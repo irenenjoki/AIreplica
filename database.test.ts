@@ -15,7 +15,7 @@ describe("database schema", () => {
       .query("SELECT name FROM sqlite_master WHERE type = 'table'")
       .all() as { name: string }[];
     const names = tables.map((t) => t.name);
-    for (const t of ["users", "email_verifications", "sessions", "conversations", "messages", "files"]) {
+    for (const t of ["users", "email_verifications", "sessions", "conversations", "messages", "files", "tasks"]) {
       expect(names).toContain(t);
     }
     db.close();
@@ -31,6 +31,8 @@ describe("database schema", () => {
   it("is safe to run twice", () => {
     const db = freshDb();
     expect(() => initSchema(db)).not.toThrow();
+    const taskColumns = (db.query("PRAGMA table_info(tasks)").all() as { name: string }[]).map((c) => c.name);
+    expect(taskColumns).toEqual(expect.arrayContaining(["title", "conversation_id", "plan_json", "step_status_json", "results_json", "approval_hash"]));
     db.close();
   });
 });

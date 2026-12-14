@@ -6,9 +6,19 @@ import { mkdirSync } from "node:fs";
 import { unlink } from "node:fs/promises";
 import { join, extname, resolve, sep } from "node:path";
 import { initSchema } from "./database";
+import { createTask, decideTask, getTask, markTaskFailed, recoverInterruptedTasks, retryTask, runTask } from "./tasks";
+import { toolRegistry } from "./tools";
+import { planChatTurn } from "./task-planner";
+import { GmailService, GMAIL_CALLBACK_PATH, registerGmailTools } from "./gmail";
+import { editPendingTaskStep } from "./tasks";
+import { describeToolProgress, interpretTaskResults } from "./task-results";
+import { loadConversationMessages, loadConversationTasks, loadConversations, persistAssistantMessage } from "./conversation-store";
+import { documentContextCharBudget, selectDocumentContext } from "./document-context";
+import { extractPdfDocument, validateUploadedDocument } from "./document-processing";
 import {
   INPUT_LIMITS,
   buildMessages,
+  describeOllamaTimeout,
   loadLlmConfig,
   ollamaChatBody,
   type Attachment,
@@ -17,6 +27,14 @@ import {
 
 const db = new Database(process.env.DB_PATH?.trim() || "emailai.sqlite");
 initSchema(db);
+recoverInterruptedTasks(db);
+const gmailService = new GmailService(db, {
+  clientId: process.env.GOOGLE_CLIENT_ID?.trim(),
+  clientSecret: process.env.GOOGLE_CLIENT_SECRET?.trim(),
+  redirectUri: process.env.GOOGLE_REDIRECT_URI?.trim(),
+  encryptionKey: process.env.GMAIL_TOKEN_ENCRYPTION_KEY?.trim(),
+}, fetch, logEvent);
+registerGmailTools(gmailService);
 
 const SESSION_COOKIE = "session_id";
 const SESSION_DAYS = 30;
@@ -26,8 +44,24 @@ const OLLAMA_MODEL = LLM.model;
 
 const UPLOAD_DIR = process.env.UPLOAD_DIR?.trim() || "./uploads";
 const MAX_FILE_SIZE = 5 * 1024 * 1024; // 5MB
-const MAX_FILE_CONTEXT_CHARS = INPUT_LIMITS.maxFileChars; // per file, injected into chat context
-const TEXT_EXTENSIONS = [".txt", ".md", ".markdown", ".csv", ".json", ".log", ".js", ".ts", ".py", ".html", ".css"];
+
+/** Remove internal tool output and arguments from the browser-facing task view. */
+function taskForClient<T extends { plan_json?: string; results_json?: string; error?: string | null }>(task: T): Omit<T, "results_json" | "approval_hash" | "user_id" | "idempotency_key"> {
+  const copy = { ...task } as T & { results_json?: string; error?: string | null; approval_hash?: unknown; user_id?: unknown; idempotency_key?: unknown };
+  delete copy.results_json;
+  delete copy.approval_hash;
+  delete copy.user_id;
+  delete copy.idempotency_key;
+  if (typeof copy.plan_json === "string") {
+    try {
+      const steps = JSON.parse(copy.plan_json) as { tool: string; permission?: string; args?: Record<string, unknown> }[];
+      copy.plan_json = JSON.stringify(steps.map((step) => step.tool === "gmail.send_email"
+        ? step
+        : { tool: step.tool, permission: step.permission, args: {} }));
+    } catch { copy.plan_json = "[]"; }
+  }
+  return copy;
+}
 
 // Data retention. 0 = keep conversations until the user deletes them.
 const RETENTION_DAYS = (() => {
@@ -90,6 +124,7 @@ async function deleteConversations(conversationIds: number[]): Promise<void> {
 
   db.transaction(() => {
     db.run(`DELETE FROM files WHERE conversation_id IN (${placeholders})`, conversationIds);
+    db.run(`DELETE FROM tasks WHERE conversation_id IN (${placeholders})`, conversationIds);
     db.run(`DELETE FROM messages WHERE conversation_id IN (${placeholders})`, conversationIds);
     db.run(`DELETE FROM conversations WHERE id IN (${placeholders})`, conversationIds);
   })();
@@ -321,29 +356,62 @@ function requireAuth(req: Request): { id: number; email: string; name: string | 
   return user;
 }
 
+async function ocrPdfPage(image: Uint8Array): Promise<string> {
+  const executable = process.env.TESSERACT_PATH?.trim() || "tesseract";
+  let processHandle: ReturnType<typeof Bun.spawn>;
+  try {
+    processHandle = Bun.spawn([executable, "stdin", "stdout", "-l", process.env.TESSERACT_LANG?.trim() || "eng"], {
+      stdin: new Response(image).body!,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+  } catch {
+    throw new Error("This PDF appears to be scanned. Install Tesseract OCR and make it available as tesseract, then upload it again.");
+  }
+  if (!(processHandle.stdout instanceof ReadableStream) || !(processHandle.stderr instanceof ReadableStream)) {
+    throw new Error("OCR process did not provide output streams.");
+  }
+  const [output, errorText, exitCode] = await Promise.all([
+    new Response(processHandle.stdout).text(),
+    new Response(processHandle.stderr).text(),
+    processHandle.exited,
+  ]);
+  if (exitCode !== 0) throw new Error("OCR could not process a PDF page: " + errorText.slice(0, 200));
+  return output.trim();
+}
+
 async function extractFileText(buffer: Buffer, filename: string, mimeType: string): Promise<string> {
   const ext = extname(filename).toLowerCase();
-
-  if (mimeType === "application/pdf" || ext === ".pdf") {
+  if (ext === ".doc") throw new Error("Legacy .doc files are not supported. Please save as .docx or PDF.");
+  const type = validateUploadedDocument(filename, mimeType, buffer);
+  if (type === "pdf") {
     const parser = new PDFParse({ data: buffer });
-    const result = await parser.getText();
-    return result.text;
+    return (await extractPdfDocument(parser, ocrPdfPage)).text;
   }
 
-  if (ext === ".docx" || mimeType === "application/vnd.openxmlformats-officedocument.wordprocessingml.document") {
+  if (type === "docx") {
     const result = await mammoth.extractRawText({ buffer });
     return result.value;
   }
 
-  if (ext === ".doc") {
-    throw new Error("Legacy .doc files aren't supported — please save as .docx or PDF");
-  }
-
-  if (mimeType.startsWith("text/") || TEXT_EXTENSIONS.includes(ext)) {
+  if (type === "text") {
     return buffer.toString("utf-8");
   }
 
   throw new Error("Unsupported file type");
+}
+
+async function loadFullStoredDocument(row: { id: number; filename: string; stored_path: string; mime_type: string | null; extracted_text: string | null }, userId: number): Promise<string> {
+  const storedText = row.extracted_text ?? "";
+  if (!storedText.trimEnd().endsWith("[...truncated]")) return storedText;
+  const root = resolve(UPLOAD_DIR) + sep;
+  const target = resolve(row.stored_path);
+  if (!target.startsWith(root)) throw new Error("The stored document path is invalid.");
+  const file = Bun.file(target);
+  if (!(await file.exists())) throw new Error("The original document file is no longer available. Upload it again to read the full document.");
+  const fullText = await extractFileText(Buffer.from(await file.arrayBuffer()), row.filename, row.mime_type ?? "");
+  db.run("UPDATE files SET extracted_text = ? WHERE id = ? AND user_id = ?", [fullText, row.id, userId]);
+  return fullText;
 }
 
 /**
@@ -352,7 +420,7 @@ async function extractFileText(buffer: Buffer, filename: string, mimeType: strin
  * password-reset email point at their own site.
  */
 function appBaseUrl(requestOrigin: string): string {
-  return (process.env.APP_URL?.trim() || requestOrigin).replace(/\/+$/, "");
+  return (process.env.APP_URL?.trim() || process.env.RENDER_EXTERNAL_URL?.trim() || requestOrigin).replace(/\/+$/, "");
 }
 
 function escapeHtml(s: string): string {
@@ -379,7 +447,7 @@ async function sendActionEmail(opts: {
     <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; line-height: 1.6; color: #1f2937; max-width: 600px; margin: 0 auto; padding: 20px;">
       <div style="background: linear-gradient(135deg, #15803d 0%, #166534 100%); padding: 30px; border-radius: 16px 16px 0 0; text-align: center;">
         <div style="width: 56px; height: 56px; border-radius: 16px; background: white; color: #15803d; display: inline-flex; align-items: center; justify-content: center; font-size: 28px; font-weight: bold;">✦</div>
-        <h1 style="color: white; margin: 16px 0 0; font-size: 24px;">Arisa Assistant</h1>
+        <h1 style="color: white; margin: 16px 0 0; font-size: 24px;">Arisa </h1>
       </div>
       <div style="background: #f9fafb; padding: 30px; border-radius: 0 0 16px 16px; border: 1px solid #e5e7eb; border-top: none;">
         <h2 style="margin: 0 0 16px; font-size: 20px;">${escapeHtml(opts.heading)}</h2>
@@ -406,7 +474,7 @@ async function sendActionEmail(opts: {
   }
 
   await transporter.sendMail({
-    from: `"Arisa Assistant" <${EMAIL_CONFIG.auth.user}>`,
+    from: `"Arisa " <${EMAIL_CONFIG.auth.user}>`,
     to: opts.to,
     subject: opts.subject,
     html,
@@ -484,6 +552,23 @@ const server = Bun.serve({
     // =========================
     // AUTH ENDPOINTS
     // =========================
+
+    if ((url.pathname === GMAIL_CALLBACK_PATH || url.pathname === "/api/gmail/oauth/callback") && req.method === "GET") {
+      const redirect = (state: string) => Response.redirect(`${appBaseUrl(url.origin)}/?gmail=${state}`, 303);
+      if (url.searchParams.has("error")) return redirect("error");
+      const sessionId = getSessionIdFromCookie(req);
+      const user = sessionId ? getUserFromSession(sessionId) : null;
+      const state = url.searchParams.get("state");
+      const code = url.searchParams.get("code");
+      if (!user || !state || !code || state.length > 256 || code.length > 4096) return redirect("error");
+      try {
+        await gmailService.completeOAuth(user.id, sessionId!, state, code);
+        return redirect("connected");
+      } catch (error) {
+        logEvent("gmail_oauth_error", { error: (error as Error).message });
+        return redirect("error");
+      }
+    }
 
     if (url.pathname === "/api/auth/register" && req.method === "POST") {
       const limit = rateLimit(clientIp(req, server), "register");
@@ -757,6 +842,13 @@ const server = Bun.serve({
       );
     }
 
+    if (url.pathname === "/chat-copy.js" && req.method === "GET") {
+      return new Response(
+        await Bun.file("./public/chat-copy.js").text(),
+        { headers: { "Content-Type": "application/javascript", "Cache-Control": "no-cache" } }
+      );
+    }
+
     if (url.pathname === "/arisa-icon.png" && req.method === "GET") {
       return new Response(
         Bun.file("./public/arisa-icon.png"),
@@ -779,7 +871,10 @@ const server = Bun.serve({
       let ollamaReachable = false;
       let modelAvailable = false;
       try {
-        const res = await fetch(`${LLM.url}/api/tags`, { signal: AbortSignal.timeout(3000) });
+        const res = await fetch(`${LLM.url}/api/tags`, {
+          headers: LLM.apiKey ? { Authorization: `Bearer ${LLM.apiKey}` } : undefined,
+          signal: AbortSignal.timeout(3000),
+        });
         if (res.ok) {
           ollamaReachable = true;
           const tags = (await res.json()) as { models?: { name: string }[] };
@@ -819,6 +914,101 @@ const server = Bun.serve({
     const auth = requireAuth(req);
     if (auth instanceof Response) return auth;
     const user = auth;
+
+    if ((url.pathname === "/api/integrations/gmail/connect" || url.pathname === "/api/gmail/connect") && req.method === "GET") {
+      const sessionId = getSessionIdFromCookie(req);
+      if (!sessionId) return Response.json({ error: "Unauthorized" }, { status: 401 });
+      try { return Response.redirect(gmailService.beginOAuth(user.id, sessionId), 302); }
+      catch (error) { return Response.json({ error: (error as Error).message }, { status: 503 }); }
+    }
+    if ((url.pathname === "/api/integrations/gmail/status" || url.pathname === "/api/gmail/status") && req.method === "GET") return Response.json(gmailService.status(user.id));
+    if ((url.pathname === "/api/integrations/gmail/disconnect" || url.pathname === "/api/gmail/disconnect") && req.method === "POST") {
+      return Response.json({ success: true, ...(await gmailService.disconnect(user.id)) });
+    }
+
+    // Durable task API. Plans are data only; execution is restricted to registered backend tools.
+    if (url.pathname === "/api/tools" && req.method === "GET") {
+      return Response.json({ tools: toolRegistry.list() });
+    }
+    if (url.pathname === "/api/tasks" && req.method === "GET") {
+      const conversationId = url.searchParams.get("conversationId");
+      if (conversationId && !/^\d+$/.test(conversationId)) return Response.json({ error: "Invalid conversation ID" }, { status: 400 });
+      const tasks = conversationId
+        ? loadConversationTasks(db, user.id, Number(conversationId))
+        : db.query("SELECT * FROM tasks WHERE user_id = ? ORDER BY created_at DESC LIMIT 100").all(user.id);
+      return Response.json({ tasks: tasks.map((task) => taskForClient(task as { plan_json?: string; results_json?: string; error?: string | null })), gmailConnected: gmailService.status(user.id).connected });
+    }
+    if (url.pathname === "/api/tasks" && req.method === "POST") {
+      const body = await req.json().catch(() => null) as { instruction?: unknown; plan?: unknown; idempotencyKey?: unknown } | null;
+      if (typeof body?.instruction !== "string") return Response.json({ error: "Instruction is required" }, { status: 400 });
+      if (body.idempotencyKey !== undefined && (typeof body.idempotencyKey !== "string" || body.idempotencyKey.length > 128)) {
+        return Response.json({ error: "Invalid idempotency key" }, { status: 400 });
+      }
+      if (body.plan !== undefined && !Array.isArray(body.plan)) return Response.json({ error: "Plan must be an array" }, { status: 400 });
+      try {
+        const task = createTask(db, { userId: user.id, instruction: body.instruction, plan: body.plan as never, idempotencyKey: body.idempotencyKey as string | undefined });
+        return Response.json({ task: taskForClient(task) }, { status: 201 });
+      } catch (error) {
+        return Response.json({ error: error instanceof Error ? error.message : "Invalid task" }, { status: 400 });
+      }
+    }
+    const taskAction = url.pathname.match(/^\/api\/tasks\/([0-9a-f-]+)(?:\/(approve|approve-and-run|reject|run|retry|cancel|email))?$/i);
+    if (taskAction) {
+      const taskId = taskAction[1]!;
+      const action = taskAction[2];
+      const existing = getTask(db, user.id, taskId);
+      if (!existing) return Response.json({ error: "Task not found" }, { status: 404 });
+      if (req.method === "GET" && !action) return Response.json({ task: taskForClient(existing), gmailConnected: gmailService.status(user.id).connected });
+      if (req.method === "PATCH" && action === "email") {
+        const body = await req.json().catch(() => null) as { to?: unknown; subject?: unknown; body?: unknown; cc?: unknown; bcc?: unknown } | null;
+        const plan = JSON.parse(existing.plan_json) as { tool: string }[];
+        const stepIndex = plan.findIndex((step) => step.tool === "gmail.send_email");
+        if (stepIndex < 0 || plan.filter((step) => step.tool === "gmail.send_email").length !== 1) return Response.json({ error: "Task has no editable email send action" }, { status: 400 });
+        try {
+          const task = editPendingTaskStep(db, user.id, taskId, stepIndex, {
+            to: body?.to, ...(typeof body?.subject === "string" ? { subject: body.subject } : {}), body: body?.body,
+            ...(typeof body?.cc === "string" && body.cc ? { cc: body.cc } : {}),
+            ...(typeof body?.bcc === "string" && body.bcc ? { bcc: body.bcc } : {}),
+          });
+          if (!task) return Response.json({ error: "Email can only be edited while awaiting approval" }, { status: 409 });
+          return Response.json({ task: taskForClient(task) });
+        } catch (error) { return Response.json({ error: error instanceof Error ? error.message : "Invalid email" }, { status: 400 }); }
+      }
+      if (req.method === "POST" && (action === "approve" || action === "reject")) {
+        try {
+          const task = decideTask(db, user.id, taskId, action);
+          if (!task) return Response.json({ error: "Task is not awaiting a decision" }, { status: 409 });
+          return Response.json({ task: taskForClient(task) });
+        } catch (error) { return Response.json({ error: error instanceof Error ? error.message : "Approval failed" }, { status: 409 }); }
+      }
+      if (req.method === "POST" && action === "approve-and-run") {
+        const plan = JSON.parse(existing.plan_json) as { tool: string }[];
+        if (!plan.some((step) => step.tool === "gmail.send_email")) return Response.json({ error: "This is not an email send task" }, { status: 400 });
+        try {
+          const approved = decideTask(db, user.id, taskId, "approve");
+          if (!approved) return Response.json({ error: "Task is not awaiting approval" }, { status: 409 });
+          return Response.json({ task: taskForClient((await runTask(db, user.id, taskId))!) });
+        } catch (error) { return Response.json({ error: error instanceof Error ? error.message : "Email approval failed" }, { status: 409 }); }
+      }
+      if (req.method === "POST" && action === "run") {
+        const task = await runTask(db, user.id, taskId);
+        if (!task) return Response.json({ error: "Task not found" }, { status: 404 });
+        return Response.json({ task: taskForClient(task) });
+      }
+      if (req.method === "POST" && action === "retry") {
+        const task = retryTask(db, user.id, taskId);
+        if (!task) return Response.json({ error: "Task not found" }, { status: 404 });
+        if (task.status === "pending" || task.status === "approved") return Response.json({ task: taskForClient((await runTask(db, user.id, taskId))!) });
+        return Response.json({ task: taskForClient(task) });
+      }
+      if (req.method === "POST" && action === "cancel") {
+        if (["completed", "failed", "cancelled"].includes(existing.status)) return Response.json({ error: "Task cannot be cancelled" }, { status: 409 });
+        if (existing.status === "running") return Response.json({ error: "A running tool cannot be safely interrupted" }, { status: 409 });
+        db.run("UPDATE tasks SET status='cancelled', updated_at=CURRENT_TIMESTAMP WHERE id=? AND user_id=? AND status IN ('pending','planning','awaiting_approval','approved')", [taskId,user.id]);
+        return Response.json({ task: taskForClient(getTask(db, user.id, taskId)!) });
+      }
+      return Response.json({ error: "Method not allowed" }, { status: 405 });
+    }
 
     // =========================
     // PROFILE
@@ -903,6 +1093,10 @@ const server = Bun.serve({
           db.run(`DELETE FROM sessions WHERE user_id = ?`, [user.id]);
           db.run(`DELETE FROM email_verifications WHERE user_id = ?`, [user.id]);
           db.run(`DELETE FROM password_resets WHERE user_id = ?`, [user.id]);
+          db.run(`DELETE FROM tasks WHERE user_id = ?`, [user.id]);
+          db.run(`DELETE FROM gmail_connections WHERE user_id = ?`, [user.id]);
+          db.run(`DELETE FROM gmail_oauth_states WHERE user_id = ?`, [user.id]);
+          db.run(`DELETE FROM gmail_send_operations WHERE user_id = ?`, [user.id]);
           db.run(`DELETE FROM users WHERE id = ?`, [user.id]);
         })();
         await Promise.all(remainingFiles.map((f) => removeStoredFile(f.stored_path)));
@@ -934,6 +1128,7 @@ const server = Bun.serve({
         if (file.size > MAX_FILE_SIZE) {
           return Response.json({ error: "File is too large (max 5MB)" }, { status: 400 });
         }
+        if (file.size === 0) return Response.json({ error: "The uploaded file is empty." }, { status: 400 });
 
         const buffer = Buffer.from(await file.arrayBuffer());
 
@@ -941,15 +1136,8 @@ const server = Bun.serve({
         try {
           extractedText = await extractFileText(buffer, file.name, file.type);
         } catch (err) {
-          const message = err instanceof Error && err.message.includes(".doc")
-            ? err.message
-            : "Unsupported file type. Please upload a text file, PDF, or Word (.docx) document.";
+          const message = err instanceof Error ? err.message : "The document could not be processed.";
           return Response.json({ error: message }, { status: 400 });
-        }
-
-        const truncated = extractedText.length > MAX_FILE_CONTEXT_CHARS;
-        if (truncated) {
-          extractedText = extractedText.slice(0, MAX_FILE_CONTEXT_CHARS) + "\n\n[...truncated]";
         }
 
         const storedName = `${crypto.randomUUID()}${extname(file.name)}`;
@@ -962,7 +1150,7 @@ const server = Bun.serve({
           )
           .get(user.id, file.name, storedPath, file.type, file.size, extractedText) as { id: number; filename: string; size: number };
 
-        return Response.json({ file: { ...record, truncated } });
+        return Response.json({ file: { ...record, truncated: false } });
       } catch (error) {
         console.error("Upload error:", error);
         return Response.json({ error: "File upload failed" }, { status: 500 });
@@ -981,7 +1169,7 @@ const server = Bun.serve({
 
       try {
         const body = (await req.json().catch(() => null)) as
-          | { message?: unknown; conversationId?: unknown; fileIds?: unknown }
+          | { message?: unknown; conversationId?: unknown; fileIds?: unknown; requestId?: unknown }
           | null;
 
         // =========================
@@ -997,6 +1185,9 @@ const server = Bun.serve({
             { error: `Your message is too long (max ${INPUT_LIMITS.maxMessageChars.toLocaleString()} characters). Attach long text as a file instead.` },
             { status: 413 }
           );
+        }
+        if (body?.requestId !== undefined && (typeof body.requestId !== "string" || !/^[0-9a-f-]{36}$/i.test(body.requestId))) {
+          return Response.json({ error: "Invalid request ID" }, { status: 400 });
         }
 
         const rawFileIds: unknown[] = Array.isArray(body?.fileIds) ? body.fileIds : [];
@@ -1022,25 +1213,39 @@ const server = Bun.serve({
         // ATTACHED FILES
         // =========================
 
-        const attachments: Attachment[] = [];
+        let sourceDocuments: { filename: string; text: string }[] = [];
         if (fileIds.length > 0) {
           const placeholders = fileIds.map(() => "?").join(",");
           const rows = db
-            .query(`SELECT filename, extracted_text FROM files WHERE id IN (${placeholders}) AND user_id = ?`)
-            .all(...fileIds, user.id) as { filename: string; extracted_text: string | null }[];
+            .query("SELECT id, filename, stored_path, mime_type, extracted_text FROM files WHERE id IN (" + placeholders + ") AND user_id = ?")
+            .all(...fileIds, user.id) as { id: number; filename: string; stored_path: string; mime_type: string | null; extracted_text: string | null }[];
           if (rows.length !== fileIds.length) {
             return Response.json({ error: "One or more attachments were not found. Please upload them again." }, { status: 400 });
           }
-          for (const r of rows) attachments.push({ filename: r.filename, text: r.extracted_text ?? "" });
-
-          const totalChars = attachments.reduce((n, a) => n + a.text.length, 0);
-          if (totalChars > INPUT_LIMITS.maxTotalAttachmentChars) {
-            return Response.json(
-              { error: "These attachments contain too much text to send together. Please attach fewer files." },
-              { status: 413 }
-            );
-          }
+          for (const row of rows) sourceDocuments.push({ filename: row.filename, text: await loadFullStoredDocument(row, user.id) });
+        } else if (conversation) {
+          // Keep documents available to follow-up questions in this conversation only.
+          const rows = db.query(
+            "SELECT id, filename, stored_path, mime_type, extracted_text FROM files WHERE user_id = ? AND conversation_id = ? " +
+            "ORDER BY created_at DESC, id DESC LIMIT 3"
+          ).all(user.id, conversation.id) as { id: number; filename: string; stored_path: string; mime_type: string | null; extracted_text: string | null }[];
+          for (const row of rows.reverse()) sourceDocuments.push({ filename: row.filename, text: await loadFullStoredDocument(row, user.id) });
         }
+        const documentContext = selectDocumentContext(
+          sourceDocuments,
+          message,
+          documentContextCharBudget(LLM.numCtx, LLM.numPredict),
+        );
+        const attachments: Attachment[] = documentContext.attachments;
+        const chatLLM = attachments.length > 0
+          ? {
+              ...LLM,
+              numPredict: Math.min(LLM.numPredict, 512),
+              firstByteTimeoutMs: LLM.documentFirstByteTimeoutMs ?? LLM.firstByteTimeoutMs,
+              idleTimeoutMs: LLM.documentIdleTimeoutMs ?? LLM.idleTimeoutMs,
+              totalTimeoutMs: LLM.documentTotalTimeoutMs ?? LLM.totalTimeoutMs,
+            }
+          : LLM;
 
         // =========================
         // BUILD PROMPT (history comes from the database, never the client)
@@ -1048,7 +1253,7 @@ const server = Bun.serve({
 
         const history: HistoryTurn[] = conversation
           ? (db
-              .query("SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY id ASC")
+              .query("SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY created_at ASC, id ASC")
               .all(conversation.id) as { role: string; content: string }[]
             ).map((m) => ({ role: m.role === "user" ? "user" : "assistant", content: m.content }))
           : [];
@@ -1057,8 +1262,8 @@ const server = Bun.serve({
           history,
           attachments,
           message,
-          numCtx: LLM.numCtx,
-          numPredict: LLM.numPredict,
+          numCtx: chatLLM.numCtx,
+          numPredict: chatLLM.numPredict,
         });
 
         if (!built.ok) {
@@ -1068,6 +1273,117 @@ const server = Bun.serve({
             { error: "Your message and attachments are too long for the AI model to read at once. Remove an attachment or shorten the message." },
             { status: 413 }
           );
+        }
+
+        // Classification is a separate constrained JSON call. Ordinary turns continue through the existing stream below.
+        let taskDecision: Awaited<ReturnType<typeof planChatTurn>> | null = null;
+        try {
+          taskDecision = await planChatTurn(chatLLM, { message, history, signal: req.signal, hasAttachments: attachments.length > 0 });
+        } catch (err) {
+          if (req.signal.aborted) {
+            chatStats.cancelled++;
+            return new Response(null, { status: 499 });
+          }
+          logEvent("task_planning_error", { error: (err as Error).message });
+        }
+        if (req.signal.aborted) {
+          chatStats.cancelled++;
+          return new Response(null, { status: 499 });
+        }
+
+        if (taskDecision?.kind === "clarification") {
+          const savedInput = db.transaction(() => {
+            const convId = conversation?.id ?? (db.query(`INSERT INTO conversations (user_id,title) VALUES (?,?) RETURNING id`)
+              .get(user.id, message.length > 40 ? `${message.slice(0, 40)}...` : message) as { id: number }).id;
+            const userMessage = db.query(`INSERT INTO messages (conversation_id,role,content) VALUES (?, 'user', ?) RETURNING id`).get(convId, message) as { id: number };
+            if (fileIds.length) {
+              const placeholders = fileIds.map(() => "?").join(",");
+              db.run(`UPDATE files SET conversation_id=?,message_id=? WHERE id IN (${placeholders}) AND user_id=?`, [convId,userMessage.id,...fileIds,user.id]);
+            }
+            return convId;
+          })();
+          const encoder = new TextEncoder();
+          const stream = new ReadableStream({ start(controller) {
+            const send = (obj: Record<string, unknown>) => controller.enqueue(encoder.encode(JSON.stringify(obj) + "\n"));
+            send({ chunk: taskDecision!.kind === "clarification" ? taskDecision!.question : "Could you clarify?", done: false, conversationId: savedInput });
+            persistAssistantMessage(db, savedInput, taskDecision!.kind === "clarification" ? taskDecision!.question : "Could you clarify?");
+            send({ chunk: "", done: true, outcome: "completed", conversationId: savedInput });
+            controller.close();
+          } });
+          return new Response(stream, { headers: { "Content-Type": "application/x-ndjson", "Cache-Control": "no-cache" } });
+        }
+
+        if (taskDecision?.kind === "task") {
+          const savedInput = db.transaction(() => {
+            const convId = conversation
+              ? conversation.id
+              : (db.query(`INSERT INTO conversations (user_id, title) VALUES (?, ?) RETURNING id`)
+                  .get(user.id, message.length > 40 ? message.substring(0, 40) + "..." : message) as { id: number }).id;
+            const userMessage = db.query(`INSERT INTO messages (conversation_id, role, content) VALUES (?, ?, ?) RETURNING id`)
+              .get(convId, "user", message) as { id: number };
+            if (fileIds.length) {
+              const placeholders = fileIds.map(() => "?").join(",");
+              db.run(`UPDATE files SET conversation_id=?, message_id=? WHERE id IN (${placeholders}) AND user_id=?`, [convId, userMessage.id, ...fileIds, user.id]);
+            }
+            return { conversationId: convId, userMessageId: userMessage.id };
+          })();
+          const task = createTask(db, {
+            userId: user.id,
+            instruction: message,
+            title: taskDecision.title,
+            plan: taskDecision.steps,
+            idempotencyKey: typeof body?.requestId === "string" ? `chat:${user.id}:${body.requestId}` : `chat:${user.id}:${savedInput.userMessageId}`,
+            conversationId: savedInput.conversationId,
+            messageId: savedInput.userMessageId,
+          });
+          const unavailableReason = taskDecision.unavailable.length
+            ? `Required integration unavailable: ${taskDecision.unavailable.join(", ")}. No external action was performed.`
+            : null;
+          const gmailConnected = gmailService.status(user.id).connected;
+          let finalTask = task;
+          const encoder = new TextEncoder();
+          const stream = new ReadableStream({
+            async start(controller) {
+              const send = (obj: Record<string, unknown>) => controller.enqueue(encoder.encode(JSON.stringify(obj) + "\n"));
+              send({ status: "planning", done: false, conversationId: savedInput.conversationId });
+              send({ chunk: `I'm breaking this request into steps: ${taskDecision!.title}.`, done: false, conversationId: savedInput.conversationId });
+              if (unavailableReason) finalTask = markTaskFailed(db, user.id, task.id, unavailableReason)!;
+              else if (task.status === "pending" && taskDecision!.steps.length > 0) {
+                finalTask = (await runTask(db, user.id, task.id, (step, index) => {
+                  send({ status: "executing", progress: describeToolProgress(step.tool, index), done: false, conversationId: savedInput.conversationId });
+                })) ?? task;
+              }
+              let interpretedReply: string | null = null;
+              let streamedInterpretedReply = false;
+              if (finalTask.status === "completed" || finalTask.status === "failed") {
+                interpretedReply = await interpretTaskResults(LLM, {
+                  title: taskDecision!.title,
+                  instruction: message,
+                  tools: taskDecision!.steps.map((step) => step.tool),
+                  results: JSON.parse(finalTask.results_json || "[]") as unknown[],
+                  failure: finalTask.status === "failed" ? finalTask.error ?? "The task failed without an error detail." : null,
+                }, fetch, req.signal, (chunk) => {
+                  streamedInterpretedReply = true;
+                  send({ chunk, done: false, conversationId: savedInput.conversationId });
+                });
+              }
+              const assistantReply = unavailableReason
+                ? `Required integration unavailable: ${taskDecision!.unavailable.join(", ")}. No external action was performed.`
+                : finalTask.status === "awaiting_approval"
+                  ? `I prepared the plan and need your approval before the consequential action. Nothing has been sent or submitted.${!gmailConnected && taskDecision.steps.some((step) => step.tool.startsWith("gmail.")) ? " Connect Gmail in Profile before continuing." : ""}`
+                  : finalTask.status === "completed"
+                    ? interpretedReply ?? "The task completed successfully."
+                    : finalTask.status === "failed"
+                      ? interpretedReply ?? "I couldn't complete the task. Check the task details for the failure."
+                      : `The task is ${finalTask.status}.`;
+              send({ task: { ...taskForClient(finalTask), title: taskDecision!.title, unavailable: taskDecision!.unavailable, gmailConnected }, done: false, conversationId: savedInput.conversationId });
+              if (!streamedInterpretedReply) send({ chunk: assistantReply, done: false, conversationId: savedInput.conversationId });
+              persistAssistantMessage(db, savedInput.conversationId, assistantReply);
+              send({ chunk: "", done: true, outcome: "completed", conversationId: savedInput.conversationId, taskId: finalTask.id });
+              controller.close();
+            },
+          });
+          return new Response(stream, { headers: { "Content-Type": "application/x-ndjson", "Cache-Control": "no-cache" } });
         }
 
         // =========================
@@ -1086,11 +1402,11 @@ const server = Bun.serve({
         req.signal.addEventListener("abort", onClientAbort);
 
         const startedAt = performance.now();
-        const totalTimer = setTimeout(() => abortWith("timeout_total"), LLM.totalTimeoutMs);
-        let idleTimer = setTimeout(() => abortWith("timeout_first_byte"), LLM.firstByteTimeoutMs);
+        const totalTimer = setTimeout(() => abortWith("timeout_total"), chatLLM.totalTimeoutMs);
+        let idleTimer = setTimeout(() => abortWith("timeout_first_byte"), chatLLM.firstByteTimeoutMs);
         const resetIdleTimer = () => {
           clearTimeout(idleTimer);
-          idleTimer = setTimeout(() => abortWith("timeout_idle"), LLM.idleTimeoutMs);
+          idleTimer = setTimeout(() => abortWith("timeout_idle"), chatLLM.idleTimeoutMs);
         };
         const clearTimers = () => {
           clearTimeout(totalTimer);
@@ -1102,8 +1418,11 @@ const server = Bun.serve({
         try {
           ollamaResponse = await fetch(`${LLM.url}/api/chat`, {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(ollamaChatBody(LLM, built.messages, true)),
+            headers: {
+              "Content-Type": "application/json",
+              ...(LLM.apiKey ? { Authorization: `Bearer ${LLM.apiKey}` } : {}),
+            },
+            body: JSON.stringify(ollamaChatBody(chatLLM, built.messages, true)),
             signal: abort.signal,
           });
         } catch (err) {
@@ -1115,11 +1434,23 @@ const server = Bun.serve({
           const timedOut = state.abortReason !== null;
           if (timedOut) chatStats.timedOut++;
           else chatStats.failed++;
-          logEvent("chat_error", { stage: "connect", reason: state.abortReason ?? "unreachable", error: (err as Error).message });
+          logEvent("chat_error", {
+            stage: "ollama_connect",
+            reason: state.abortReason ?? "unreachable",
+            elapsedMs: Math.round(performance.now() - startedAt),
+            model: chatLLM.model,
+            hasAttachments: attachments.length > 0,
+            attachmentCount: attachments.length,
+            estimatedPromptTokens: built.estimatedPromptTokens,
+            error: (err as Error).message,
+          });
+          const timeoutMessage = state.abortReason
+            ? describeOllamaTimeout(state.abortReason, attachments.length > 0)
+            : "Could not reach the AI model. Make sure Ollama is running.";
           return Response.json(
             {
               error: timedOut
-                ? "The AI model took too long to respond. Please try again."
+                ? timeoutMessage
                 : "Could not reach the AI model. Make sure Ollama is running.",
             },
             { status: timedOut ? 504 : 502 }
@@ -1196,6 +1527,8 @@ const server = Bun.serve({
               }
             };
 
+            if (attachments.length > 0) send({ status: "reading_document", conversationId });
+
             let fullResponse = "";
             let buffer = "";
             let final: OllamaChunk | null = null;
@@ -1270,7 +1603,11 @@ const server = Bun.serve({
               notice = "[Reply stopped before it finished.]";
             } else if (state.abortReason) {
               outcome = "timeout";
-              notice = "[Reply interrupted: the AI model took too long to respond.]";
+              notice = state.abortReason === "timeout_first_byte"
+                ? "[Reply interrupted: Ollama did not produce the first response in time. The model may still be loading; try again shortly.]"
+                : state.abortReason === "timeout_idle"
+                  ? "[Reply interrupted: Ollama stopped sending response data. Please retry the request.]"
+                  : "[Reply interrupted: Ollama exceeded the maximum response time. Ask about a specific section to narrow the document.]";
             } else {
               outcome = "failed";
               notice = "[Reply interrupted: the AI model stopped unexpectedly. Please try again.]";
@@ -1278,7 +1615,7 @@ const server = Bun.serve({
 
             const saved = notice ? (fullResponse ? `${fullResponse}\n\n${notice}` : notice) : fullResponse;
             try {
-              db.run(`INSERT INTO messages (conversation_id, role, content) VALUES (?, ?, ?)`, [conversationId, "assistant", saved]);
+              persistAssistantMessage(db, conversationId, saved);
             } catch (err) {
               logEvent("chat_error", { stage: "save_reply", error: (err as Error).message });
             }
@@ -1318,6 +1655,8 @@ const server = Bun.serve({
               historyTurnsUsed: built.historyTurnsUsed,
               historyTurnsDropped: built.historyTurnsDropped,
               attachments: attachments.length,
+              selectedDocumentPages: Object.values(documentContext.includedPages).reduce((count, pages) => count + pages.length, 0),
+              omittedDocumentPages: Object.values(documentContext.omittedPages).reduce((count, pages) => count + pages.length, 0),
               malformedChunks: malformedChunks || undefined,
             });
           },
@@ -1342,9 +1681,7 @@ const server = Bun.serve({
     // =========================
 
     if (url.pathname === "/api/conversations" && req.method === "GET") {
-      const conversations = db
-        .query("SELECT id, title, created_at FROM conversations WHERE user_id = ? ORDER BY created_at DESC")
-        .all(user.id) as { id: number; title: string; created_at: string }[];
+      const conversations = loadConversations(db, user.id);
 
       return Response.json({ conversations });
     }
@@ -1363,9 +1700,7 @@ const server = Bun.serve({
         return Response.json({ error: "Conversation not found" }, { status: 404 });
       }
 
-      const messages = db
-        .query("SELECT id, role, content, created_at FROM messages WHERE conversation_id = ? ORDER BY id ASC")
-        .all(id) as { id: number; role: string; content: string; created_at: string }[];
+      const messages = loadConversationMessages(db, id);
 
       const attachments = db
         .query("SELECT message_id, filename FROM files WHERE conversation_id = ? AND message_id IS NOT NULL")

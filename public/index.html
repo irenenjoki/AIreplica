@@ -4,21 +4,31 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
 
-  <title>Arisa Assistant</title>
+  <title>Arisa </title>
 
   <link rel="icon" type="image/png" href="/arisa-icon.png" />
+
+  <script>
+    try {
+      if (localStorage.getItem("theme") === "dark") {
+        document.documentElement.setAttribute("data-theme", "dark");
+      }
+    } catch {}
+  </script>
 
   <link rel="stylesheet" href="/style.css" />
 </head>
 
 <body>
 
+  <div id="appStartup" class="app-startup" role="status" aria-live="polite">Loading Arisa…</div>
+
   <!-- Auth Screen -->
   <div id="authScreen" class="auth-screen">
     <div class="auth-card">
       <div class="auth-header">
         <div class="logo"><img src="/arisa-icon.png" alt="ARISA" /></div>
-        <h1>Arisa Assistant</h1>
+        <h1>Arisa </h1>
         <p>Sign in to continue</p>
       </div>
 
@@ -134,7 +144,7 @@
         <div class="logo"><img src="/arisa-icon.png" alt="ARISA" /></div>
 
         <div class="sidebar-title">
-          <h1>Arisa Assistant</h1>
+          <h1>Arisa </h1>
           <p data-model-name>qwen2.5:3b</p>
         </div>
 
@@ -234,6 +244,15 @@
               <button type="submit" class="btn-primary">Save changes</button>
             </div>
           </form>
+
+          <section class="settings-card" aria-labelledby="gmailSettingsTitle">
+            <h3 id="gmailSettingsTitle">Gmail connection</h3>
+            <p id="gmailConnectionStatus" class="setting-note" role="status">Checking Gmail connection…</p>
+            <div class="form-actions">
+              <button type="button" id="connectGmailBtn" class="btn-primary">Connect Gmail</button>
+              <button type="button" id="disconnectGmailBtn" class="btn-secondary hidden">Disconnect Gmail</button>
+            </div>
+          </section>
         </div>
       </section>
 
@@ -295,7 +314,7 @@
 
         <div>
 
-          <h2>Arisa Assistant</h2>
+          <h2>Arisa </h2>
 
           <div class="model-info">
             <span class="status-dot"></span>
@@ -444,7 +463,7 @@
     </form>
   </dialog>
 
-  <script src="/script.js"></script>
+  <script type="module" src="/script.js"></script>
 
 </body>
 </html>

@@ -8,6 +8,7 @@ A self-hosted AI chat assistant powered by [Ollama](https://ollama.com) (`qwen2.
 - **Profile & settings** — edit display name, deactivate (sign in again to reactivate) or permanently delete the account
 - **Email verification** — SMTP verification tokens (Ethereal for testing, real SMTP for production)
 - **Chat** — streaming responses via Ollama with timeouts, Stop button and context-window budgeting; history persisted in SQLite
+- **Tasks** — Ollama classifies each chat turn into conversation or a validated task plan; backend-only tools execute task steps, with approval for WRITE/SEND actions and task cards in chat
 - **File attachments** — PDF, DOCX, and text files extracted and injected into chat context (5 MB cap)
 - **Frontend** — auth screen, chat UI, conversation sidebar, dark/light theme
 - **Database** — SQLite schema auto-migrated on startup
@@ -32,7 +33,10 @@ Copy `.env.example` to `.env` and fill it in. Every setting is described in that
 
 | Variable | Default | What it does |
 |---|---|---|
-| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASS` | — | Email for verification links. If unset, links are printed to the console. |
+| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASS` | — | Email for account verification and password resets only. Not used for Gmail integration. |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | — | OAuth web-client credentials for connecting Gmail accounts. |
+| `GOOGLE_REDIRECT_URI` | — | Must exactly match the callback URI registered in Google Cloud Console. |
+| `GMAIL_TOKEN_ENCRYPTION_KEY` | — | Base64 encoding of 32 random bytes; encrypts Gmail tokens at rest. |
 | `OLLAMA_URL` | `http://localhost:11434` | Where Ollama runs. |
 | `OLLAMA_MODEL` | `qwen2.5:3b` | Model to use. |
 | `OLLAMA_NUM_CTX` | `8192` | Context window (prompt + reply), in tokens. |
@@ -110,7 +114,28 @@ CI runs lint, typecheck, and tests on every push/PR via GitHub Actions (`.github
 
 ## Database
 
-The SQLite database (`emailai.sqlite`, or `DB_PATH`) and its tables are created automatically on startup. Tables: `users`, `email_verifications`, `sessions`, `conversations`, `messages`, `files`.
+The SQLite database (`emailai.sqlite`, or `DB_PATH`) and its tables are created automatically on startup. Tables include `users`, `email_verifications`, `sessions`, `conversations`, `messages`, `files` and `tasks`.
+
+## Task API foundation
+
+- Each chat turn is first classified by the configured Ollama model using a non-streaming JSON request. Ordinary turns retain the existing streamed response path. Action requests become durable tasks associated with the conversation.
+- `GET /api/tools` lists the registered backend tool allowlist, including the configured Gmail tools.
+- `GET /api/tasks` and `GET /api/tasks/:id` return only the signed-in user's tasks.
+- `POST /api/tasks` creates a durable task. Optional `idempotencyKey` prevents retry duplicates; optional `plan` must contain registered tools and schema-valid arguments.
+- `POST /api/tasks/:id/approve` or `/reject` records a user decision for the exact saved plan. Changed arguments invalidate the approval. Chat text cannot approve actions.
+- `POST /api/tasks/:id/run` executes only trusted backend-registered handlers. `POST /api/tasks/:id/retry` resumes at the failed step, and `POST /api/tasks/:id/cancel` cancels a task before execution.
+
+Gmail is implemented in `gmail.ts`; job discovery, browser automation, document processing and career-document generation remain contracts without registered tools. Gmail tokens are encrypted with AES-256-GCM using `GMAIL_TOKEN_ENCRYPTION_KEY`, and OAuth state is bound to the initiating signed-in session. Tokens stay on the backend and are never sent to Ollama or the browser. Gmail sends use a stable execution key. If a send response is uncertain, retries are blocked to avoid accidental duplicates; check Gmail Sent before proceeding.
+
+### Connect Gmail
+
+1. In Google Cloud Console, create or select a project and enable the **Gmail API**.
+2. Configure the OAuth consent screen with `gmail.readonly`, `gmail.compose`, and `gmail.send`. Add your Google account as a test user while the app is in testing mode. Google may require verification before production use of these scopes.
+3. Create an OAuth client ID of type **Web application**. For local development, set `GOOGLE_REDIRECT_URI=http://localhost:3000/api/integrations/gmail/callback` and add that exact URL as an authorized redirect URI. In production, use `https://<actual-public-backend-host>/api/integrations/gmail/callback`; this repository does not configure the production hostname, so replace the placeholder with the real deployed backend hostname.
+4. Set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `GOOGLE_REDIRECT_URI` on the server. Generate `GMAIL_TOKEN_ENCRYPTION_KEY` with `openssl rand -base64 32`. Back up the key securely; stored Gmail tokens cannot be decrypted without it.
+5. Restart ARISA, sign in over HTTPS, open **Profile → Gmail connection**, and choose **Connect Gmail**. If Gmail was already connected before `gmail.send` was added, choose **Reconnect Gmail** and grant the new send permission. **Disconnect Gmail** removes stored credentials and attempts to revoke Google's grant.
+
+Registered tools are `gmail.get_connection_status`, `gmail.search_emails`, `gmail.search_and_read`, `gmail.read_email`, `gmail.create_draft`, and `gmail.send_email`. A search-and-read request searches the connected user's mailbox, selects the newest match, and retrieves its full message content. Tool results are summarized by Ollama for chat; provider identifiers and raw results stay out of the browser-facing task view. Creating a Gmail draft and sending require task approval. Send tasks display recipient, optional CC/BCC, subject, and full message; edits update the exact task arguments and invalidate approval. The **Send** control in the email preview authorizes sending. Writing an email for review in chat does not create a Gmail message. SMTP remains dedicated to ARISA account emails.
 
 ## Known limitations / next steps
 

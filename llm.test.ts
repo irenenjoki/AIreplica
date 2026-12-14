@@ -59,6 +59,7 @@ describe("ollamaChatBody", () => {
     expect(body.options.num_ctx).toBe(4096);
     expect(body.options.num_predict).toBe(256);
     expect(body.think).toBe(false);
+    expect((ollamaChatBody(cfg, [], true) as { stream: boolean }).stream).toBe(true);
   });
 });
 

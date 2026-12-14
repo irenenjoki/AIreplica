@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: arisa
+    runtime: docker
+    plan: starter
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /
+    disk:
+      name: arisa-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: OLLAMA_URL
+        value: https://ollama.com
+      - key: OLLAMA_MODEL
+        value: gemma4:31b
+      - key: OLLAMA_API_KEY
+        sync: false
+      - key: DB_PATH
+        value: /data/emailai.sqlite
+      - key: UPLOAD_DIR
+        value: /data/uploads
+      - key: RETENTION_DAYS
+        value: "0"
