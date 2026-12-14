@@ -44,3 +44,9 @@ uploads
 
 # evaluation outputs (may contain model replies); commit summaries in docs/ instead
 evals/results/
+
+# Local biometric service artifacts and sensitive storage
+.venv/
+face_service/models/*.onnx
+face_service/data/
+data/face_profiles.sqlite*
